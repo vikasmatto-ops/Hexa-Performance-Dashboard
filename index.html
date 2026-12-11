@@ -50,14 +50,14 @@ const defaultState=()=>({version:1,employees:[],scorecards:{},incidents:[],setti
 const SUPABASE_URL='https://ajmbknswodxdrfjwamxz.supabase.co';
 const SUPABASE_PUBLISHABLE_KEY='sb_publishable_NxqLjk-aVY9zkXYBq_VOtQ_3HZV-xg5';
 const db=window.supabase?.createClient?.(SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY,{auth:{persistSession:true,autoRefreshToken:true}})||null;
-let state=defaultState();
+let state=defaultState(), accessRole='denied';
 let ready=false,cloudRevision=0,pendingSnapshot=null,saving=false,saveFailed=false,lastSavedSnapshot='',cloudUser=null;
 const gate=document.getElementById('authGate');
 const authMessage=document.getElementById('cloudLoginMessage');
 const loginForm=document.getElementById('cloudLoginForm');
 const recoveryForm=document.getElementById('cloudRecoveryForm');
 const recoveryRequest=document.getElementById('requestRecovery');
-let recoveryMode=new URLSearchParams(window.location.hash.replace(/^#/, '')).get('type')==='recovery';
+let recoveryMode=['recovery','invite'].includes(new URLSearchParams(window.location.hash.replace(/^#/, '')).get('type'));
 function enterRecoveryMode(){
  recoveryMode=true; gate.classList.remove('hidden');loginForm.hidden=true;
  recoveryRequest.hidden=true;recoveryForm.hidden=false;
@@ -66,6 +66,7 @@ function enterRecoveryMode(){
 if(recoveryMode)enterRecoveryMode();
 if(db){db.auth.onAuthStateChange(event=>{
  if(event==='PASSWORD_RECOVERY')enterRecoveryMode();
+ if(event==='SIGNED_OUT'){ready=false;accessRole='denied';state=defaultState();pendingSnapshot=null;document.getElementById('app').textContent='';document.getElementById('nav').textContent='';gate.classList.remove('hidden');}
 });}
 
 const cloudHealth=document.getElementById('cloudHealth');
@@ -90,11 +91,11 @@ const id=()=>String(Date.now())+'_'+Math.random().toString(36).slice(2,7);
 const pkey=()=>year+'-Q'+quarter;
 const monthLabels=()=>[['Jan','Feb','Mar'],['Apr','May','Jun'],['Jul','Aug','Sep'],['Oct','Nov','Dec']][quarter-1];
 function persist(){
- if(!ready||saveFailed)return;
+ if(accessRole!=='admin'||!ready||saveFailed)return;
  pendingSnapshot=JSON.stringify(state);setHealth('saving…','warn');void flushToCloud();
 }
 async function flushToCloud(){
- if(saving||saveFailed||!ready||!pendingSnapshot)return;
+ if(accessRole!=='admin'||saving||saveFailed||!ready||!pendingSnapshot)return;
  saving=true;
  try{
    while(pendingSnapshot){
@@ -108,10 +109,10 @@ async function flushToCloud(){
  finally{saving=false}
 }
 async function loadFromCloud(){
- const {data,error}=await db.from('dashboard_state').select('revision,payload').eq('id',1).maybeSingle();
+ const {data,error}=accessRole==='manager'?await db.rpc('dashboard_manager_state'):await db.from('dashboard_state').select('revision,payload').eq('id',1).maybeSingle();
  if(error)throw error;
  if(!data){cloudRevision=0;state=defaultState();}
- else {if(!validState(data.payload))throw Error('Unexpected cloud data format: refusing to overwrite');cloudRevision=Number(data.revision);state=data.payload;upgradeAwards(state);if(!state.awardApprovals)state.awardApprovals={};}
+ else {if(!validState(data.payload))throw Error('Unexpected cloud data format: refusing to overwrite');cloudRevision=Number(data.revision);state=data.payload;if(accessRole==='admin')upgradeAwards(state);if(!state.awardApprovals)state.awardApprovals={};}
  lastSavedSnapshot=JSON.stringify(state);selectedId=null;editingId=null;editingIncident=null;
  setHealth('connected · revision '+cloudRevision);
 }
@@ -156,7 +157,40 @@ function incidents(){let items=quarterIncidents().sort((a,b)=>b.date.localeCompa
 function policy(){let s=state.settings;return `<section class="panel"><h2>Scoring policy</h2><p class="help">Changes affect all quarters in the shared cloud tool, including previously entered scores. Export a backup before making changes.</p><form id="policyform"><h3>Monthly score weights</h3><div class="formgrid">${METRICS.map(([k,l])=>field(l+' (%)','weight_'+k,s.weights[k],'number','min="0" max="100" required')).join('')}</div><div class="separator"></div><h3>Quarterly reward structure</h3><div class="formgrid">${field('1st place (₹)','award0',s.awardValues[0],'number','min="0" required')}${field('2nd place (₹)','award1',s.awardValues[1],'number','min="0" required')}${field('3rd place (₹)','award2',s.awardValues[2],'number','min="0" required')}${field('Minimum reward score','awardMin',s.awardMinimum,'number','min="0" max="100" required')}</div><div class="toolbar"><button type="submit" class="btn">Save policy settings</button><button class="btn secondary" type="button" data-action="resetPolicy">Restore defaults</button></div></form></section>
 <section class="panel"><h2>Variable payout rules</h2><p class="help">Bands are indicative and only applicable if the written compensation policy permits performance differentiation.</p><table><thead><tr><th>Quarterly score</th><th>Proposed variable</th><th>Action</th></tr></thead><tbody><tr><td>80–100</td><td>100%</td><td>Meets expectations; full pay</td></tr><tr><td>70–79.99</td><td>90%</td><td>Coaching and corrections</td></tr><tr><td>60–69.99</td><td>75%</td><td>Formal improvement plan</td></tr><tr><td>Below 60</td><td>50%</td><td>Formal review before any pay decision</td></tr></tbody></table><div class="note alert"><strong>Rollout safeguard:</strong> Use a pilot quarter with no payroll consequences, review the appointment letters and bonus terms, communicate targets beforehand, and apply changes prospectively. No fixed-rupee fines or recovery of losses from salaries are built into this tool.</div></section>
 <section class="panel"><h2>Data and audit</h2><p class="help">Keep a dated backup each quarter. JSON preserves all dashboard records; CSV opens in Excel for management reporting.</p><div class="toolbar"><button class="btn secondary" data-action="exportCsv">Download quarterly CSV</button><button class="btn secondary" data-action="exportBackup">Download full JSON backup</button><button class="btn secondary" data-action="importBackup">Restore JSON backup</button><button class="btn danger" data-action="clearData">Clear cloud data</button></div><div class="separator"></div><h3>Recent activity</h3>${state.audit.length?`<div class="tablewrap"><table><thead><tr><th>Time</th><th>Action</th><th>Details</th></tr></thead><tbody>${state.audit.slice(-15).reverse().map(a=>`<tr><td>${esc(a.at.slice(0,16).replace('T',' '))}</td><td>${esc(a.type)}</td><td>${esc(a.details)}</td></tr>`).join('')}</tbody></table></div>`:empty('No changes recorded yet','Edits and approvals will appear here.')}</section>`}
-function render(){navbar();let body={overview,scorecards,incidents,employees,policy}[view]();document.getElementById('app').innerHTML=header()+(flash?`<div class="noticebar">${esc(flash)}</div>`:'')+body;flash='';document.getElementById('quarter').value='Q'+quarter;document.getElementById('year').value=String(year)}
+function managerTable(headers,rows){return '<div class="tablewrap"><table><thead><tr>'+headers.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';}
+function managerScore(n){return n===null||!Number.isFinite(n)?'Pending':String(percent(n));}
+function renderManager(){
+ const side=document.querySelector('.sidefoot');if(side)side.textContent='Performance Manager - Read-only - Compensation restricted';
+ const foot=document.querySelector('.foot');if(foot)foot.textContent='Internal performance information. Confidential compensation and private notes are excluded.';
+ const people=active(),awards=awardRows().slice(0,3);
+ if(!['overview','scorecards','employees','incidents'].includes(view))view='overview';
+ document.getElementById('nav').innerHTML=[['overview','Overview'],['scorecards','Monthly scorecards'],['incidents','Error register'],['employees','Team register']].map(([k,n])=>'<button data-nav="'+k+'" class="'+(view===k?'active':'')+'">'+n+'</button>').join('')+'<button id="dashboardSignOut">Sign out</button>';
+ let body='';
+ if(view==='overview'){
+ body='<div class="grid cols-4">'+[['Active employees',people.length],['Complete scorecards',people.filter(e=>quarterScore(e.id)!==null).length+' / '+people.length],['Top 3 reward budget',format(state.settings.awardValues.reduce((a,b)=>a+b,0))]].map(([l,v])=>'<section class="panel stat"><div class="label">'+esc(l)+'</div><div class="value">'+esc(v)+'</div></section>').join('')+'</div>';
+ body+='<section class="panel"><h2>Quarterly rankings</h2>'+(awards.length?managerTable(['Rank','Employee','Function','Score','Recognition reward'],awards.map((e,i)=>[i+1,e.name,e.team,managerScore(e.score),awardFor(e.id)===null?'Tie - review':format(awardFor(e.id))])):empty('No qualifying nominations yet',''))+'</section>';
+ body+='<section class="panel"><h2>Team performance</h2>'+managerTable(['Employee','Function','Quarter score','Review status','Issues'],people.map(e=>[e.name,e.team,managerScore(quarterScore(e.id)),card(e.id).review,relevantInc(e.id).length]))+'</section>';
+ }else if(view==='scorecards'){
+ if(!selectedId||!people.some(e=>e.id===selectedId))selectedId=people[0]?.id||null;
+ if(!selectedId){body='<section class="panel">'+empty('No active employees','')+'</section>';}else{
+ const c=card(selectedId);body='<section class="panel"><h2>Individual scorecard</h2><div class="field"><label for="personselect">Employee</label><select id="personselect">'+people.map(e=>'<option value="'+esc(e.id)+'" '+(e.id===selectedId?'selected':'')+'>'+esc(e.name)+'</option>').join('')+'</select></div>'+managerTable(['Performance parameter','Weight',...monthLabels()],METRICS.map(([k,l])=>[l,state.settings.weights[k]+'%',...c.months.map(m=>m[k]??'Pending')]).concat([['Weighted monthly score','100%',...c.months.map(m=>managerScore(monthScore(m)))]]))+'<div class="note">Quarterly score: '+esc(managerScore(quarterScore(selectedId)))+' | Review status: '+esc(c.review)+'</div></section>';
+ }
+ }else if(view==='employees'){
+ body='<section class="panel"><h2>Team register</h2>'+managerTable(['Employee','Function','Status'],state.employees.map(e=>[e.name,e.team,e.archived?'Archived':'Active']))+'</section>';
+ }else{
+ body='<section class="panel"><h2>Quarterly issue register</h2>'+managerTable(['Date','Employee','Category','Severity','Responsibility','Finding','Status'],quarterIncidents().map(i=>[i.date,emp(i.employeeId)?.name||'Former employee',i.category,i.severity,i.responsibility,i.finding,i.status]))+'</section>';
+ }
+ document.getElementById('app').innerHTML=header()+'<div class="noticebar">Performance Manager | Read-only access. Salary, CTC, variable pay and confidential notes are not available.</div>'+body;
+ document.getElementById('quarter').value='Q'+quarter;document.getElementById('year').value=String(year);
+ document.getElementById('dashboardSignOut').onclick=dashboardSignOut;
+}
+async function dashboardSignOut(){
+ if(accessRole==='admin'&&(saving||pendingSnapshot||saveFailed)){alert('Save or back up your changes before signing out.');return;}
+ const {error}=await db.auth.signOut();if(error){alert(error.message);return;}
+ ready=false;accessRole='denied';state=defaultState();document.getElementById('app').textContent='';location.reload();
+}
+
+function render(){if(!ready||accessRole==='denied')return;if(accessRole==='manager'){renderManager();return;}navbar();const out=document.createElement('button');out.textContent='Sign out';out.onclick=dashboardSignOut;document.getElementById('nav').appendChild(out);let body={overview,scorecards,incidents,employees,policy}[view]();document.getElementById('app').innerHTML=header()+(flash?`<div class="noticebar">${esc(flash)}</div>`:'')+body;flash='';document.getElementById('quarter').value='Q'+quarter;document.getElementById('year').value=String(year)}
 function download(name,type,content){let b=new Blob([content],{type});let url=URL.createObjectURL(b);let a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 function csvCell(v){let str=String(v??'');if(/^[=+@\-\t\r]/.test(str))str="'"+str;return '"'+str.replace(/"/g,'""')+'"'}
 function csv(rows){return rows.map(row=>row.map(csvCell).join(',')).join('\r\n')}
@@ -167,13 +201,13 @@ function demo(){if(state.employees.length&&!confirm('Append sample employees to 
 function getVal(fd,name){return String(fd.get(name)||'').trim()}
 function setScore(e){let i=selectedId,k=e.target.dataset.score,m=Number(e.target.dataset.month),value=e.target.value;if(value!==''&&(Number(value)<0||Number(value)>100||!Number.isFinite(Number(value)))){alert('Score must be between 0 and 100.');render();return}let c=card(i,true);if(!c.months[m])c.months[m]={};c.months[m][k]=value===''?null:Number(value);c.review='Draft';delete state.awardApprovals[pkey()+'|'+i];log('Score updated',emp(i)?.name+' · '+monthLabels()[m]+' · '+k);persist();render()}
 // Events
-const nav=document.getElementById('nav');document.addEventListener('click',e=>{let node=e.target.closest('[data-nav],[data-action]');if(!node)return;if(node.dataset.nav){view=node.dataset.nav;editingId=null;editingIncident=null;render();return}let a=node.dataset.action;try{if(a==='exportCsv')exportCsv();if(a==='print')window.print();if(a==='exportBackup')download('Insurance_Performance_Backup_'+new Date().toISOString().slice(0,10)+'.json','application/json',JSON.stringify(state,null,2));if(a==='importBackup')document.getElementById('backupfile').click();if(a==='importRoster')document.getElementById('rosterfile').click();if(a==='rosterTemplate')download('Insurance_Team_Roster_Template.csv','text/csv','name,team,annual ctc,annual variable\r\n');if(a==='loadDemo')demo();if(a==='editEmployee'){editingId=node.dataset.id;render();document.getElementById('employeeName')?.focus()}if(a==='cancelEdit'){editingId=null;render()}if(a==='archiveEmployee'){let e=emp(node.dataset.id);if(e&&confirm((e.archived?'Restore ':'Archive ')+e.name+'? Historical records will be preserved.')){e.archived=!e.archived;log('Roster status',e.name+' / '+(e.archived?'archived':'restored'));persist();render()}}if(a==='editIncident'){editingIncident=node.dataset.id;render()}if(a==='cancelIncident'){editingIncident=null;render()}if(a==='resetPolicy'){if(confirm('Restore default weights and reward amounts? Existing scores will be recalculated.')){state.settings=defaultState().settings;log('Policy reset','Default policy restored');persist();render()}}if(a==='approveAward'){let staff=node.dataset.id,amt=awardFor(staff);if(!amt||amt<=0){alert('No eligible reward nomination. Resolve any tie first.');return}if(card(staff).review!=='HR cleared'){alert('The employee must have HR-cleared quarterly scorecards before a reward sign-off can be recorded.');return}let reference=prompt('Name of approving manager / HR reference (required):');if(!reference?.trim())return;state.awardApprovals[pkey()+'|'+staff]={amount:amt,reference:reference.trim(),at:new Date().toISOString()};log('Reward sign-off',emp(staff)?.name+' / '+format(amt)+' / '+reference.trim());persist();render()}if(a==='removeAward'){let staff=node.dataset.id;if(confirm('Reverse recorded reward sign-off for '+emp(staff)?.name+'?')){delete state.awardApprovals[pkey()+'|'+staff];log('Reward sign-off reversed',emp(staff)?.name);persist();render()}}if(a==='clearData'){if(confirm('Erase ALL CLOUD records on every device? Download a backup first.')){state=defaultState();selectedId=null;editingId=null;persist();flash='Cloud clearing requested. Confirm the saved status at bottom right.';render()}}}catch(err){alert(err.message||err)}});
-document.addEventListener('change',e=>{let t=e.target;if(t.id==='year'){year=Number(t.value);render()}else if(t.id==='quarter'){quarter=Number(t.value.slice(1));render()}else if(t.id==='personselect'){selectedId=t.value;render()}else if(t.dataset.score){setScore(e)}else if(t.dataset.notes!==undefined){let c=card(selectedId,true);c.notes[Number(t.dataset.notes)]=t.value;log('Observation updated',emp(selectedId)?.name);persist()}else if(t.id==='review'){let c=card(selectedId,true),s=quarterScore(selectedId);if(t.value==='HR cleared'&&(s===null)){alert('Complete all 3 monthly scorecards before HR clearance.');render();return}c.review=t.value;if(t.value!=='HR cleared')delete state.awardApprovals[pkey()+'|'+selectedId];log('Review status',emp(selectedId)?.name+' / '+t.value);persist();render()}else if(t.id==='reviewNote'){let c=card(selectedId,true);c.reviewNote=t.value;persist()}});
-document.addEventListener('submit',e=>{let form=e.target;if(!['employeeform','incidentform','policyform'].includes(form.id))return;e.preventDefault();let fd=new FormData(form);if(form.id==='employeeform'){let name=getVal(fd,'employeeName'),team=getVal(fd,'team'),a=Number(getVal(fd,'annualCTC')),v=Number(getVal(fd,'annualVariable'));if(!name||!Number.isFinite(a)||!Number.isFinite(v)||a<0||v<0||v>a){alert('Check CTC and variable values. Variable cannot exceed CTC.');return}let found=state.employees.find(x=>x.name.toLowerCase()===name.toLowerCase()&&x.id!==editingId);if(found){alert('An employee with this name already exists.');return}if(editingId){let obj=emp(editingId);Object.assign(obj,{name,team,annualCTC:a,annualVariable:v});log('Employee edited',name)}else{let obj={id:id(),name,team,annualCTC:a,annualVariable:v,archived:false};state.employees.push(obj);selectedId=obj.id;log('Employee added',name)}editingId=null;persist();flash='Employee saved.';render()}
+const nav=document.getElementById('nav');document.addEventListener('click',e=>{let node=e.target.closest('[data-nav],[data-action]');if(!node)return;if(accessRole!=='admin'){if(node.dataset.nav&&['overview','scorecards','incidents','employees'].includes(node.dataset.nav)){view=node.dataset.nav;render();}return;}if(node.dataset.nav){view=node.dataset.nav;editingId=null;editingIncident=null;render();return}let a=node.dataset.action;try{if(a==='exportCsv')exportCsv();if(a==='print')window.print();if(a==='exportBackup')download('Insurance_Performance_Backup_'+new Date().toISOString().slice(0,10)+'.json','application/json',JSON.stringify(state,null,2));if(a==='importBackup')document.getElementById('backupfile').click();if(a==='importRoster')document.getElementById('rosterfile').click();if(a==='rosterTemplate')download('Insurance_Team_Roster_Template.csv','text/csv','name,team,annual ctc,annual variable\r\n');if(a==='loadDemo')demo();if(a==='editEmployee'){editingId=node.dataset.id;render();document.getElementById('employeeName')?.focus()}if(a==='cancelEdit'){editingId=null;render()}if(a==='archiveEmployee'){let e=emp(node.dataset.id);if(e&&confirm((e.archived?'Restore ':'Archive ')+e.name+'? Historical records will be preserved.')){e.archived=!e.archived;log('Roster status',e.name+' / '+(e.archived?'archived':'restored'));persist();render()}}if(a==='editIncident'){editingIncident=node.dataset.id;render()}if(a==='cancelIncident'){editingIncident=null;render()}if(a==='resetPolicy'){if(confirm('Restore default weights and reward amounts? Existing scores will be recalculated.')){state.settings=defaultState().settings;log('Policy reset','Default policy restored');persist();render()}}if(a==='approveAward'){let staff=node.dataset.id,amt=awardFor(staff);if(!amt||amt<=0){alert('No eligible reward nomination. Resolve any tie first.');return}if(card(staff).review!=='HR cleared'){alert('The employee must have HR-cleared quarterly scorecards before a reward sign-off can be recorded.');return}let reference=prompt('Name of approving manager / HR reference (required):');if(!reference?.trim())return;state.awardApprovals[pkey()+'|'+staff]={amount:amt,reference:reference.trim(),at:new Date().toISOString()};log('Reward sign-off',emp(staff)?.name+' / '+format(amt)+' / '+reference.trim());persist();render()}if(a==='removeAward'){let staff=node.dataset.id;if(confirm('Reverse recorded reward sign-off for '+emp(staff)?.name+'?')){delete state.awardApprovals[pkey()+'|'+staff];log('Reward sign-off reversed',emp(staff)?.name);persist();render()}}if(a==='clearData'){if(confirm('Erase ALL CLOUD records on every device? Download a backup first.')){state=defaultState();selectedId=null;editingId=null;persist();flash='Cloud clearing requested. Confirm the saved status at bottom right.';render()}}}catch(err){alert(err.message||err)}});
+document.addEventListener('change',e=>{let t=e.target;if(accessRole!=='admin'&&!['year','quarter','personselect'].includes(t.id))return;if(t.id==='year'){year=Number(t.value);render()}else if(t.id==='quarter'){quarter=Number(t.value.slice(1));render()}else if(t.id==='personselect'){selectedId=t.value;render()}else if(t.dataset.score){setScore(e)}else if(t.dataset.notes!==undefined){let c=card(selectedId,true);c.notes[Number(t.dataset.notes)]=t.value;log('Observation updated',emp(selectedId)?.name);persist()}else if(t.id==='review'){let c=card(selectedId,true),s=quarterScore(selectedId);if(t.value==='HR cleared'&&(s===null)){alert('Complete all 3 monthly scorecards before HR clearance.');render();return}c.review=t.value;if(t.value!=='HR cleared')delete state.awardApprovals[pkey()+'|'+selectedId];log('Review status',emp(selectedId)?.name+' / '+t.value);persist();render()}else if(t.id==='reviewNote'){let c=card(selectedId,true);c.reviewNote=t.value;persist()}});
+document.addEventListener('submit',e=>{let form=e.target;if(!['employeeform','incidentform','policyform'].includes(form.id))return;e.preventDefault();if(accessRole!=='admin')return;let fd=new FormData(form);if(form.id==='employeeform'){let name=getVal(fd,'employeeName'),team=getVal(fd,'team'),a=Number(getVal(fd,'annualCTC')),v=Number(getVal(fd,'annualVariable'));if(!name||!Number.isFinite(a)||!Number.isFinite(v)||a<0||v<0||v>a){alert('Check CTC and variable values. Variable cannot exceed CTC.');return}let found=state.employees.find(x=>x.name.toLowerCase()===name.toLowerCase()&&x.id!==editingId);if(found){alert('An employee with this name already exists.');return}if(editingId){let obj=emp(editingId);Object.assign(obj,{name,team,annualCTC:a,annualVariable:v});log('Employee edited',name)}else{let obj={id:id(),name,team,annualCTC:a,annualVariable:v,archived:false};state.employees.push(obj);selectedId=obj.id;log('Employee added',name)}editingId=null;persist();flash='Employee saved.';render()}
 if(form.id==='incidentform'){let obj=Object.fromEntries(fd.entries());if(!obj.employeeId||!obj.description){alert('Employee and incident details are required.');return}if(editingIncident){Object.assign(state.incidents.find(x=>x.id===editingIncident),obj);log('Incident reviewed',obj.employeeId+' / '+obj.category)}else{state.incidents.push({id:id(),...obj});log('Incident recorded',obj.employeeId+' / '+obj.category)}editingIncident=null;persist();flash='Incident saved.';render()}
 if(form.id==='policyform'){let weights={};METRICS.forEach(([k])=>weights[k]=Number(getVal(fd,'weight_'+k)));if(Object.values(weights).some(x=>!Number.isFinite(x)||x<0)||Object.values(weights).reduce((a,b)=>a+b,0)!==100){alert('Scorecard weights must total exactly 100%.');return}let awardValues=[0,1,2].map(i=>Number(getVal(fd,'award'+i))),min=Number(getVal(fd,'awardMin'));if(awardValues.some(v=>!Number.isFinite(v)||v<0)||!Number.isFinite(min)||min<0||min>100){alert('Review reward amounts and eligibility score.');return}state.settings.weights=weights;state.settings.awardValues=awardValues;state.settings.awardMinimum=min;log('Policy changed','Weights and reward settings updated');persist();flash='Policy settings saved.';render()}});
-document.getElementById('backupfile').addEventListener('change',async e=>{let file=e.target.files[0];if(!file)return;try{let data=JSON.parse(await file.text());if(data.version!==1||!Array.isArray(data.employees)||!data.scorecards||!Array.isArray(data.incidents)||!data.settings||!data.audit)throw Error('Not a supported backup file');if(!confirm('Replace the shared CLOUD database with this backup? This affects all connected devices.'))return;state=data;upgradeAwards(state);persist();selectedId=null;flash='Cloud restore requested. Confirm saved status at bottom right.';render()}catch(err){alert('Backup could not be loaded: '+err.message)}e.target.value=''});
-document.getElementById('rosterfile').addEventListener('change',async e=>{let file=e.target.files[0];if(!file)return;try{importRoster(await file.text())}catch(err){alert('Roster import failed: '+err.message)}e.target.value=''});
+document.getElementById('backupfile').addEventListener('change',async e=>{let file=e.target.files[0];if(!file||accessRole!=='admin')return;try{let data=JSON.parse(await file.text());if(data.version!==1||!Array.isArray(data.employees)||!data.scorecards||!Array.isArray(data.incidents)||!data.settings||!data.audit)throw Error('Not a supported backup file');if(!confirm('Replace the shared CLOUD database with this backup? This affects all connected devices.'))return;state=data;upgradeAwards(state);persist();selectedId=null;flash='Cloud restore requested. Confirm saved status at bottom right.';render()}catch(err){alert('Backup could not be loaded: '+err.message)}e.target.value=''});
+document.getElementById('rosterfile').addEventListener('change',async e=>{let file=e.target.files[0];if(!file||accessRole!=='admin')return;try{importRoster(await file.text())}catch(err){alert('Roster import failed: '+err.message)}e.target.value=''});
 // Sign-in / cloud state bootstrap. No confidential data is loaded until
 // the signed-in user is verified against the private app_admins table.
 async function establishUser(){
@@ -181,10 +215,10 @@ async function establishUser(){
  if(!db){authMessage.textContent='Supabase library failed to load. Check internet connection and reload.';return;}
  const {data:{user},error:userError}=await db.auth.getUser();
  if(userError||!user){gate.classList.remove('hidden');authMessage.textContent='Please sign in with your authorised account.';return;}
- const {data:allowed,error:roleError}=await db.rpc('dashboard_is_admin');
- if(roleError||allowed!==true){await db.auth.signOut();gate.classList.remove('hidden');authMessage.textContent='This account does not have dashboard administrator access.';return;}
+ const {data:allowed,error:roleError}=await db.rpc('dashboard_access_role');
+ if(roleError||!['admin','manager'].includes(allowed)){await db.auth.signOut();gate.classList.remove('hidden');authMessage.textContent='This account does not have authorised dashboard access.';return;}
  try{
-  cloudUser=user;
+  cloudUser=user;accessRole=allowed;
   await loadFromCloud();ready=true;gate.classList.add('hidden');render();
  }catch(err){gate.classList.remove('hidden');authMessage.textContent='Cloud setup incomplete: '+(err.message||err);}
 }
@@ -235,10 +269,10 @@ recoveryForm.addEventListener('submit',async event=>{
   button.disabled=false;
  }
 });
-document.getElementById('emergencyBackup').addEventListener('click',()=>{
+document.getElementById('emergencyBackup').addEventListener('click',()=>{if(accessRole!=='admin')return;
  download('Insurance_Emergency_Backup_'+new Date().toISOString().slice(0,10)+'.json','application/json',JSON.stringify(state,null,2));
 });
-document.getElementById('cloudRetry').addEventListener('click',()=>{
+document.getElementById('cloudRetry').addEventListener('click',()=>{if(accessRole!=='admin')return;
  cloudError.classList.remove('visible');saveFailed=false;
  pendingSnapshot=JSON.stringify(state);void flushToCloud();
 });
@@ -256,7 +290,7 @@ setInterval(async()=>{
  if(!ready||saving||pendingSnapshot||saveFailed||document.visibilityState!=='visible')return;
  if(document.activeElement?.closest?.('form'))return;
  try{
-  const {data,error}=await db.from('dashboard_state').select('revision').eq('id',1).maybeSingle();
+  const {data,error}=accessRole==='manager'?await db.rpc('dashboard_manager_state'):await db.from('dashboard_state').select('revision').eq('id',1).maybeSingle();
   if(error)throw error;
   if(data&&Number(data.revision)!==cloudRevision){await loadFromCloud();flash='Updated from another device.';render();}
  }catch(err){setHealth('refresh check failed; your last saved data is retained','warn')}
